@@ -18,7 +18,11 @@ local function scan(lines, lnum)
     while col <= #line do
       local char = line:sub(col, col)
       if in_string then
-        if char == '"' then in_string = false end
+        if char == "\\" then
+          col = col + 1 -- an escape, such as \"
+        elseif char == '"' then
+          in_string = false
+        end
       elseif char == '"' then
         in_string = true
       elseif line:sub(col, col + 1) == "//" then

@@ -14,5 +14,7 @@ vim.api.nvim_buf_create_user_command(0, "SolvRun", function() require("solv").ru
   desc = "Save this file and run it with solv",
 })
 
+require("solv").lsp(vim.api.nvim_get_current_buf())
+
 vim.b.undo_ftplugin = "setlocal commentstring< comments< formatoptions< expandtab< shiftwidth< softtabstop<"
   .. " | silent! delcommand -buffer SolvRun"

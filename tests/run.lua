@@ -1,5 +1,6 @@
 -- Run from the plugin folder: nvim --clean --cmd "set rtp^=." -l tests/run.lua
 vim.cmd("filetype plugin indent on | syntax on")
+require("solv").setup({ lsp = false }) -- until the tests of the language server
 
 local failures = 0
 local function check(name, got, want)
@@ -81,9 +82,55 @@ for _, case in ipairs({
   { "a / b // c", "/", "solvOperator" },
   { "a / b // c", "// c", "solvComment" },
   { [["// no"]], "// no", "solvString" },
-  { [[def a = "\"; def b = 1;]], "def b", "solvKeyword" }, -- no escapes in Solv
+  { [[def a = "\"; def b = 1;"; nil]], "def b", "solvString" }, -- \" doesn't end it
+  { [[def a = "\"; def b = 1;"; nil]], "nil", "solvNil" },
+  { [["a\\"; nil]], "nil", "solvNil" },
+  { [["one\ntwo"]], [[\n]], "solvEscape" },
+  { [["a\tb\rc"]], [[\r]], "solvEscape" },
+  { [["a\\b"]], [[\\]], "solvEscape" },
+  { [["say \"hi\""]], [[\"hi]], "solvEscape" },
+  { [["smile \u{1F600}"]], [[\u{1F600}]], "solvEscape" },
+  { [["\u{1F600}x"]], "x", "solvString" },
+  { [["bad \q"]], [[\q]], "solvEscapeError" },
+  { "1e21", "1e21", "solvNumber" },
+  { "x = 2.5e-7;", "e-7", "solvNumber" },
+  { "x = 3E+2;", "E+2", "solvNumber" },
+  { "x = 1e;", "e", "" },
+  { "x = 7 % 3;", "%", "solvOperator" },
   { "\"one\ntwo\"; nil", "two", "solvString" },
   { "\"one\ntwo\"; nil", "nil", "solvNil" },
+  -- Every keyword
+  { "enum Shape { Empty }", "enum", "solvKeyword" },
+  { "enum Shape { Empty }", "Shape", "solvStruct" },
+  { "while true { break; }", "break", "solvKeyword" },
+  { "while true { continue; }", "continue", "solvKeyword" },
+  { "return 1;", "return", "solvKeyword" },
+  { "use shapes;", "use", "solvInclude" },
+  { "pub def f() = 1;", "pub", "solvInclude" },
+  { "use games.board as b;", "as", "solvInclude" },
+  { "def Dog.speak(self) = self.name;", "self.", "solvSelf" },
+  { "myself = 1;", "myself", "" },
+  -- Types
+  { "def price: number = 2.5;", "number", "solvBuiltinType" },
+  { "def ok: bool = true;", "bool", "solvBuiltinType" },
+  { "def describe(x: any) = 1;", "any", "solvBuiltinType" },
+  { "def names: [string] = [];", "string", "solvBuiltinType" },
+  { "def nickname: string? = nil;", "?", "solvOperator" },
+  { "def area(s: Shape) -> Size { }", "Shape", "solvType" },
+  { "def area(s: Shape) -> Size { }", "->", "solvOperator" },
+  { "def area(s: Shape) -> Size { }", "Size", "solvType" },
+  { "def c: shapes.Circle = x;", "Circle", "solvType" },
+  { "def c: shapes.Circle = x;", "shapes", "" },
+  { "def l: [Dog] = [];", "Dog", "solvType" },
+  { "def m: {string: Dog} = {};", "Dog", "solvType" },
+  { "def s: Stack<Dog> = x;", "Stack", "solvType" },
+  { "def s: Stack<Dog> = x;", "Dog", "solvType" },
+  { "def f: def(Dog) -> Cat = g;", "Cat", "solvType" },
+  { "n: number => 1,", "number", "solvBuiltinType" },
+  { "d: Dog => d.name,", "Dog", "solvType" },
+  { [[def ages = {"Bo": count};]], "count", "" },
+  { "Dog { name: rex }", "rex", "" },
+  { "Dog { name: rex }", "Dog", "" },
 }) do
   check("highlight " .. case[2] .. " in " .. case[1], group(case[1], case[2]), case[3])
 end
@@ -212,6 +259,106 @@ vim.notify = function(text) message = text end
 require("solv").setup({ path = "/no/such/solv" })
 vim.cmd.SolvRun()
 check("missing solv", message and message:find("/no/such/solv", 1, true) ~= nil, true)
+
+-- The language server, with the solv binary in $SOLV, or beside this plugin
+local solv = vim.env.SOLV or vim.fs.normalize(vim.fn.getcwd() .. "/../solv/bin/solv")
+if vim.fn.executable(solv) == 0 then
+  failures = failures + 1
+  print("FAIL language server: no solv at " .. solv .. "; set $SOLV")
+else
+  vim.cmd("silent! %bwipeout!")
+  vim.notify = function(text) message = text end
+  require("solv").setup({ path = solv, lsp = true })
+  local project = dir .. "/project"
+  vim.fn.mkdir(project .. "/.git", "p")
+  project = vim.uv.fs_realpath(project)
+  vim.fn.writefile({
+    "// A circle",
+    "pub struct Circle { radius: number }",
+    "pub def grow(c: Circle, by: number) -> Circle = Circle { radius: c.radius + by };",
+  }, project .. "/shapes.slv")
+  vim.fn.writefile({
+    "use shapes;",
+    "use std.strings;",
+    "def big = shapes.grow(shapes.Circle { radius: 1 }, 2);",
+    "def words = strings.split(\"a b\", \" \");",
+    "print(big.radius);",
+  }, project .. "/main.slv")
+  vim.cmd.edit(vim.fn.fnameescape(project .. "/main.slv"))
+  local buf = vim.api.nvim_get_current_buf()
+  local function client()
+    return vim.lsp.get_clients({ bufnr = buf, name = "solv" })[1]
+  end
+  check("lsp attaches", vim.wait(5000, function() return client() ~= nil end), true)
+  check("lsp root", client() and client().root_dir, project)
+
+  local function request(method, row, col)
+    local params = vim.lsp.util.make_position_params(0, "utf-16")
+    params.position = { line = row, character = col }
+    local answers = vim.lsp.buf_request_sync(buf, method, params, 5000) or {}
+    for _, answer in pairs(answers) do
+      if answer.result then return answer.result end
+    end
+  end
+  local hover = request("textDocument/hover", 2, 19) -- grow
+  check("lsp hover", hover and hover.contents.value,
+    "```solv\ngrow: def(shapes.Circle, number) -> shapes.Circle\n```")
+  local definition = request("textDocument/definition", 2, 19)
+  definition = definition and (definition[1] or definition)
+  check("lsp definition", definition and vim.uv.fs_realpath(vim.uri_to_fname(definition.uri)), project .. "/shapes.slv")
+  check("lsp definition line", definition and definition.range.start.line, 2)
+  local std = request("textDocument/definition", 3, 22) -- split
+  std = std and (std[1] or std)
+  check("lsp definition in std", std and vim.uri_to_fname(std.uri):match("/std/strings%.slv$") ~= nil, true)
+
+  vim.api.nvim_buf_set_lines(buf, 4, 5, false, { "print(big.rad" })
+  local completion = request("textDocument/completion", 4, 13)
+  local labels = {}
+  for _, item in ipairs(completion and (completion.items or completion) or {}) do
+    labels[#labels + 1] = item.label
+  end
+  check("lsp completion", labels, { "radius" })
+
+  vim.api.nvim_buf_set_lines(buf, 4, 5, false, { "print(big.size);" })
+  local function errors() return vim.diagnostic.get(buf, { severity = vim.diagnostic.severity.ERROR }) end
+  local function size_error()
+    for _, error in ipairs(errors()) do
+      if error.message:find("size", 1, true) then return error end
+    end
+  end
+  check("lsp errors", vim.wait(5000, function() return #errors() == 1 and size_error() ~= nil end), true)
+  check("lsp error line", size_error() and size_error().lnum, 4)
+  vim.api.nvim_buf_set_lines(buf, 4, 5, false, { "print(big.radius);" })
+  check("lsp errors go away", vim.wait(5000, function() return #errors() == 0 end), true)
+  for _, c in ipairs(vim.lsp.get_clients()) do c:stop() end
+  vim.wait(2000, function() return #vim.lsp.get_clients() == 0 end)
+
+  -- Before 0.11, with vim.lsp.start()
+  package.loaded["solv"] = nil
+  local config, enable = vim.lsp.config, vim.lsp.enable
+  vim.lsp.enable("solv", false)
+  vim.lsp.config, vim.lsp.enable = nil, nil
+  require("solv").setup({ path = solv })
+  vim.cmd("silent! %bwipeout!")
+  vim.cmd.edit(vim.fn.fnameescape(project .. "/shapes.slv"))
+  buf = vim.api.nvim_get_current_buf()
+  check("lsp attaches before 0.11", vim.wait(5000, function() return client() ~= nil end), true)
+  check("lsp root before 0.11", client() and client().root_dir, project)
+  for _, c in ipairs(vim.lsp.get_clients()) do c:stop() end
+  vim.wait(2000, function() return #vim.lsp.get_clients() == 0 end)
+  vim.lsp.config, vim.lsp.enable = config, enable
+
+  -- No solv: one message, which says where it looked
+  package.loaded["solv"] = nil
+  message = nil
+  require("solv").setup({ path = "/no/such/solv" })
+  vim.cmd.edit(vim.fn.fnameescape(project .. "/main.slv"))
+  check("lsp without solv", message and message:find("language server", 1, true) ~= nil
+    and message:find("/no/such/solv", 1, true) ~= nil, true)
+  message = nil
+  vim.cmd.edit(vim.fn.fnameescape(project .. "/shapes.slv"))
+  check("lsp without solv says it once", message, nil)
+end
 
 vim.fn.delete(dir, "rf")
 print(failures == 0 and "all passed" or failures .. " failed")
